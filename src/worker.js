@@ -46,14 +46,56 @@ async function analyze(env,body){
  }
  return json({error:'AI 辨識失敗：'+errors.join('；')+'。可重新辨識或手動記錄。'},502);
 }
-export default {async fetch(req,env){const u=new URL(req.url);if(!u.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.APP_TOKEN)return json({error:'請先設定 APP_TOKEN'},503);if(req.headers.get('Authorization')!==`Bearer ${env.APP_TOKEN}`)return json({error:'App 通行密碼錯誤'},401);try{if(u.pathname==='/api/status'&&req.method==='GET')return json({ai:!!env.GEMINI_API_KEY,cloud:!!env.DB,background:!!env.AI_JOBS});if(u.pathname==='/api/jobs'||u.pathname.startsWith('/api/jobs/')){if(!env.AI_JOBS)return json({error:'雲端背景辨識尚未完成部署'},503);return await env.AI_JOBS.get(env.AI_JOBS.idFromName('fitlog-personal-v1')).fetch(req);}if(u.pathname==='/api/analyze'&&req.method==='POST'){if(Number(req.headers.get('content-length'))>4000000)return json({error:'照片過大'},413);const raw=await req.text();if(raw.length>4000000)return json({error:'照片過大'},413);return await analyze(env,JSON.parse(raw));}if(u.pathname==='/api/state'&&env.DB){if(req.method==='GET'){const r=await env.DB.prepare('SELECT data, revision FROM app_state WHERE id=1').first();return json(r?{state:JSON.parse(r.data),revision:r.revision}:{state:null,revision:0});}if(req.method==='PUT'){const raw=await req.text();if(raw.length>1500000)return json({error:'資料過大，請匯出備份'},413);const {state,revision}=JSON.parse(raw);if(!state||!Array.isArray(state.entries)||!Array.isArray(state.weights)||!state.goals||!Number.isInteger(revision))return json({error:'格式錯誤'},400);let r;if(revision===0)r=await env.DB.prepare('INSERT OR IGNORE INTO app_state(id,data,revision) VALUES(1,?,1)').bind(JSON.stringify(state)).run();else r=await env.DB.prepare('UPDATE app_state SET data=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify(state),revision).run();return r.meta.changes?json({revision:revision+1}):json({error:'雲端有較新資料，請先下載或備份'},409);}}return json({error:'功能未設定'},404);}catch(e){console.warn('Worker request failed',e.name);return json({error:'後端處理失敗（'+e.name+'），請重新嘗試'},500);}}};
+export default {async fetch(req,env){const u=new URL(req.url);if(!u.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.APP_TOKEN)return json({error:'請先設定 APP_TOKEN'},503);if(req.headers.get('Authorization')!==`Bearer ${env.APP_TOKEN}`)return json({error:'App 通行密碼錯誤'},401);try{if(u.pathname==='/api/status'&&req.method==='GET')return json({ai:!!env.GEMINI_API_KEY,cloud:!!env.AI_JOBS||!!env.DB,background:!!env.AI_JOBS,autosync:!!env.AI_JOBS});if(u.pathname==='/api/sync'||u.pathname==='/api/jobs'||u.pathname.startsWith('/api/jobs/')){if(!env.AI_JOBS)return json({error:'雲端背景辨識尚未完成部署'},503);return await env.AI_JOBS.get(env.AI_JOBS.idFromName('fitlog-personal-v1')).fetch(req);}if(u.pathname==='/api/analyze'&&req.method==='POST'){if(Number(req.headers.get('content-length'))>4000000)return json({error:'照片過大'},413);const raw=await req.text();if(raw.length>4000000)return json({error:'照片過大'},413);return await analyze(env,JSON.parse(raw));}if(u.pathname==='/api/state'&&env.DB){if(req.method==='GET'){const r=await env.DB.prepare('SELECT data, revision FROM app_state WHERE id=1').first();return json(r?{state:JSON.parse(r.data),revision:r.revision}:{state:null,revision:0});}if(req.method==='PUT'){const raw=await req.text();if(raw.length>1500000)return json({error:'資料過大，請匯出備份'},413);const {state,revision}=JSON.parse(raw);if(!state||!Array.isArray(state.entries)||!Array.isArray(state.weights)||!state.goals||!Number.isInteger(revision))return json({error:'格式錯誤'},400);let r;if(revision===0)r=await env.DB.prepare('INSERT OR IGNORE INTO app_state(id,data,revision) VALUES(1,?,1)').bind(JSON.stringify(state)).run();else r=await env.DB.prepare('UPDATE app_state SET data=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify(state),revision).run();return r.meta.changes?json({revision:revision+1}):json({error:'雲端有較新資料，請先下載或備份'},409);}}return json({error:'功能未設定'},404);}catch(e){console.warn('Worker request failed',e.name);return json({error:'後端處理失敗（'+e.name+'），請重新嘗試'},500);}}};
 
 const JOB_TTL=7*86400000,LEASE=360000;
+const validDay=d=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d);
+const bounded=(x,min,max)=>typeof x==='number'&&Number.isFinite(x)&&x>=min&&x<=max;
+function validSyncOp(o){
+ if(!o||typeof o.id!=='string'||!isJobId(o.id)||!['entry','weight','goal'].includes(o.kind)||typeof o.key!=='string'||o.key.length>100||!o.key||typeof o.importOnly!=='boolean')return false;
+ if(o.kind==='goal')return fields.includes(o.key)&&bounded(o.value,1,50000);
+ if(o.kind==='weight'&&!validDay(o.key))return false;
+ if(o.value===null)return !o.importOnly;
+ const v=o.value;
+ if(!v||typeof v!=='object'||Array.isArray(v))return false;
+ if(o.kind==='weight')return v.day===o.key&&(v.weight==null||bounded(v.weight,1,500))&&(v.waist==null||bounded(v.waist,1,300));
+ return v.id===o.key&&validDay(v.day)&&['早餐','午餐','晚餐','點心'].includes(v.meal)&&Array.isArray(v.items)&&v.items.length<=100&&v.items.every(i=>i&&typeof i.name==='string'&&i.name.length<=500&&fields.every(k=>i[k]==null||bounded(i[k],0,100000)))&&JSON.stringify(v).length<=100000;
+}
 const isJobId=id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 export class AnalysisJobs {
  constructor(ctx,env){
   this.ctx=ctx;this.env=env;this.sql=ctx.storage.sql;
   this.sql.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, day TEXT NOT NULL, meal TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, input TEXT, result TEXT, error TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0)");
+  this.sql.exec("CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT, PRIMARY KEY(kind,key))");
+  this.sql.exec("CREATE TABLE IF NOT EXISTS sync_seen (id TEXT PRIMARY KEY)");
+  this.sql.exec("CREATE TABLE IF NOT EXISTS sync_meta (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)");
+  this.sql.exec("INSERT OR IGNORE INTO sync_meta(id,revision) VALUES(1,0)");
+ }
+ syncRecords(body){
+  if(!body||!Number.isSafeInteger(body.since)||body.since< -1||!Array.isArray(body.ops)||body.ops.length>40||!body.ops.every(validSyncOp))return json({error:'同步資料格式錯誤；本機紀錄仍保留，請匯出備份'},400);
+  const response=this.ctx.storage.transactionSync(()=>{
+   let revision=[...this.sql.exec("SELECT revision FROM sync_meta WHERE id=1")][0].revision,changed=false;
+   const ack=[];
+   for(const o of body.ops){
+    if([...this.sql.exec("SELECT id FROM sync_seen WHERE id=?",o.id)].length){ack.push(o.id);continue}
+    const existing=[...this.sql.exec("SELECT value FROM records WHERE kind=? AND key=?",o.kind,o.key)][0];
+    if(!o.importOnly||!existing){
+     const value=o.value===null?null:JSON.stringify(o.value);
+     if(!existing||existing.value!==value){
+      this.sql.exec("INSERT INTO records(kind,key,value) VALUES(?,?,?) ON CONFLICT(kind,key) DO UPDATE SET value=excluded.value",o.kind,o.key,value);
+      changed=true;
+     }
+     if(o.kind==='entry'&&o.value!==null){
+      this.sql.exec("UPDATE jobs SET status='deleted',input=NULL,result=NULL,error=NULL,updated=? WHERE id=? AND status='ready'",Date.now(),o.key);
+     }
+    }
+    this.sql.exec("INSERT INTO sync_seen(id) VALUES(?)",o.id);ack.push(o.id);
+   }
+   if(changed){revision++;this.sql.exec("UPDATE sync_meta SET revision=? WHERE id=1",revision)}
+   const rows=body.since!==revision||body.ops.length?[...this.sql.exec("SELECT kind,key,value FROM records WHERE value IS NOT NULL")].map(r=>({kind:r.kind,key:r.key,value:JSON.parse(r.value)})):null;
+   return {revision,ack,rows};
+  });
+  return json(response);
  }
  list(){
   return [...this.sql.exec("SELECT id,day,meal,mode,status,result,error,created,updated,CASE WHEN input IS NOT NULL AND status='failed' THEN 1 ELSE 0 END AS retryable FROM jobs WHERE status!='deleted' ORDER BY created DESC LIMIT 100")].map(x=>({...x,result:x.result?JSON.parse(x.result):null,remote:true}));
@@ -75,6 +117,7 @@ export class AnalysisJobs {
   const u=new URL(req.url),method=req.method;
   try{
    if(!this.env.APP_TOKEN||req.headers.get('Authorization')!=='Bearer '+this.env.APP_TOKEN)return json({error:'App 通行密碼錯誤'},401);
+   if(u.pathname==='/api/sync'&&method==='POST'){if(Number(req.headers.get('content-length'))>2000000)return json({error:'同步批次過大'},413);const raw=await req.text();if(raw.length>2000000)return json({error:'同步批次過大'},413);return this.syncRecords(JSON.parse(raw));}
    this.cleanup();
    if(u.pathname==='/api/jobs'&&method==='GET')return json({jobs:this.list(),background:true});
    if(u.pathname==='/api/jobs'&&method==='POST'){

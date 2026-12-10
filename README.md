@@ -1,4 +1,4 @@
-# Fitlog — 我的增肌日記 v0.1.4
+# Fitlog — 我的增肌日記 v0.1.5
 
 個人使用的 PWA，手機可拍照、讀營養標示、文字辨識、手動記錄。預設 2300 kcal / 120 g 蛋白質，可修改。雲端部署後不用家中電腦常開。
 
@@ -11,21 +11,17 @@
 也可使用 Node.js LTS：`npm install`、`npx wrangler login`、`npm run deploy`、`npx wrangler secret put GEMINI_API_KEY`、`npx wrangler secret put APP_TOKEN`。
 
 ## 雲端背景辨識（v0.1.3）
-Cloudflare Durable Objects SQLite + alarm 自動由 Wrangler 部署設定建立，不須額外 D1 或 Queue。上傳收到 202 後可離開 App；任務由雲端執行，重新開啟 App 時同步。上傳途中不可關閉。待確認結果與失敗紀錄保留七天；成功後立即清除暫存照片；失敗的原始資料最長保留七天供手動重試，移除任務則立即清除。確認後營養紀錄仍儲存在本機，D1 仍為可選。免費額度、部署權限及服務狀態可能影響執行。中斷任務可由雲端重試一次，可能消耗額外 API 額度。
+Cloudflare Durable Objects SQLite + alarm 自動由 Wrangler 部署設定建立，不須額外 D1 或 Queue。上傳收到 202 後可離開 App；任務由雲端執行，重新開啟 App 時同步。上傳途中不可關閉。待確認結果與失敗紀錄保留七天；成功後立即清除暫存照片；失敗的原始資料最長保留七天供手動重試，移除任務則立即清除。確認後營養紀錄透過自動同步保存至同一 Durable Object；已成功保存才清除對應 AI 任務。免費額度、部署權限及服務狀態可能影響執行。中斷任務可由雲端重試一次，可能消耗額外 API 額度。
 
-## 可選：D1 雲端備份與跨裝置同步
-初版預設本機儲存，不需要 D1 也能使用 AI。若要雲端同步：
-1. `npx wrangler d1 create fitlog`
-2. 將輸出的 D1 binding 加進 `wrangler.jsonc`，binding 必須為 `DB`。
-3. `npx wrangler d1 execute fitlog --remote --file=schema.sql`
-4. `npm run deploy`。在 App 設定確認雲端資料庫已設定，點「上傳本機紀錄」或「下載雲端紀錄」。初版為手動同步；有版本衝突會拒絕寫入，先備份再下載。只適用一位使用者。
+## v0.1.5 自動雲端同步
+沿用既有 AI_JOBS Durable Object 的 SQLite 儲存，不需要額外 D1 或設定。首次開啟時自動遷移舊版 localStorage 資料，以單筆記錄和個別目標合併，舊資料不覆蓋已存在的雲端記錄或刪除標記。新手機輸入同一 APP_TOKEN 即可取得雲端資料；首次同步前請保留舊裝置。離線變更會持久化於本機待送佇列，恢復連線後補送。不同記錄各自合併，同一筆記錄以最後成功同步的修改為準。同步完成前勿清除本機網站資料；保留 JSON 備份功能。已知限制：同一日體態為一筆記錄，兩台裝置同時改同一筆可能最後寫入覆蓋先前變更；同一瀏覽器多分頁同時編輯亦可能競爭。舊 D1 手動 API 保留但新版介面不使用。
 
 ## 注意
 - Gemini 4 Hydrogen、3.8 Flash、3.5 Flash Lite 為暫定模型 ID，以帳號真正可用的模型為準；可修改 wrangler.jsonc 的變數。照片與文字走主力模型，只有營養標示優先走 Lite；部分暫時錯誤或額度不足會切換備用模型。
 - AI API 尚未以真實金鑰測試。食物照片估算不是實際秤重，請檢查份量，未知數值不計入總和且標記 *。
 - Google 免費方案可能使用輸入改善服務，不要上傳公司資料或身分資訊；照片暫存於私有雲端任務，成功後清除，失敗時保留至重試成功、移除或七天到期。App 通行密碼在本機儲存，用於保護後端。
-- 瀏覽器清除網站資料可能丟失本機紀錄；請定期匯出 JSON 或同步 D1。離線時可手動新增，AI 需要網路。
-- v0.1 尚未加入 AI 下一餐建議、健身訓練日誌、條碼、提醒、自動同步。
+- 瀏覽器清除網站資料可能丟失尚未同步的紀錄；請確認已同步並定期匯出 JSON。離線時可手動新增，AI 需要網路。
+- v0.1 尚未加入 AI 下一餐建議、健身訓練日誌、條碼、提醒。
 
 官方文件：https://developers.cloudflare.com/workers/ 、https://developers.cloudflare.com/workers/configuration/secrets/ 、https://ai.google.dev/gemini-api/docs
 

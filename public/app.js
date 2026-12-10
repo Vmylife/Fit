@@ -2,7 +2,91 @@ const $=id=>document.getElementById(id), F={kcal:['熱量','kcal'],protein:['蛋
 const date=(d=new Date())=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;const offset=(s,n)=>{let d=new Date(s+'T12:00:00');d.setDate(d.getDate()+n);return date(d)};const defaults={goals:{kcal:2300,protein:120,carbs:300,fat:69,sugar:50,sodium:2300,fiber:25},entries:[],weights:[]};let state;try{state=JSON.parse(localStorage.getItem('fitlog-v1'))||structuredClone(defaults)}catch{state=structuredClone(defaults)};let day=date(),draft=[],editing=null,photoData=null,source='manual',note='',mode='manual',photoMode='photo',rev=null,busy=false,reviewId=null;let jobs=[];try{jobs=JSON.parse(localStorage.getItem('fitlog-jobs-v3')||'[]');if(!Array.isArray(jobs))jobs=[]}catch{};for(const x of jobs)if(!x.remote&&(x.status==='running'||x.status==='queued'||x.status==='uploading')){x.status='failed';x.error='舊版任務已中斷，請重新選照片或輸入文字。'}const jobInputs=new Map();let syncing=false,submitting=false;let dismissed=[];try{dismissed=JSON.parse(localStorage.getItem('fitlog-job-dismissed')||'[]');if(!Array.isArray(dismissed))dismissed=[]}catch{};const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const round=x=>Math.round(x*10)/10;const blank=()=>({name:'',portion:'',...Object.fromEntries(Object.keys(F).map(k=>[k,null]))});const favorite=[{name:'福樂超能蛋白 堅果可可',portion:'375 ml',kcal:205,protein:21.4,carbs:24,fat:2.6,sugar:24,sodium:276.4,fiber:null,source:'label'},{name:'茶葉蛋',portion:'1 顆',kcal:75,protein:6.5,carbs:0.5,fat:5,sugar:null,sodium:null,fiber:0,source:'estimate'},{name:'白飯',portion:'熟重 150 g',kcal:195,protein:4,carbs:43,fat:0.4,sugar:null,sodium:null,fiber:0.6,source:'estimate'},{name:'雞胸肉',portion:'熟重 100 g',kcal:165,protein:31,carbs:0,fat:3.6,sugar:0,sodium:null,fiber:0,source:'estimate'}];
 function toast(s){$('toast').textContent=s;$('toast').style.display='block';clearTimeout(toast.timer);toast.timer=setTimeout(()=>$('toast').style.display='none',3500)}
 function saveJobs(){try{localStorage.setItem('fitlog-jobs-v3',JSON.stringify(jobs))}catch{toast('待確認資料無法寫入本機，請保持網頁開啟')}renderJobs()}
-function persist(){localStorage.setItem('fitlog-v1',JSON.stringify(state));render()}
+function persist(){persistRecords();render()}
+
+const SYNC_KEY='fitlog-records-v1';
+function recordMap(s){
+ const m=new Map();
+ for(const e of s.entries||[])m.set('entry:'+e.id,{kind:'entry',key:e.id,value:e});
+ for(const x of s.weights||[])m.set('weight:'+x.day,{kind:'weight',key:x.day,value:x});
+ for(const k of Object.keys(F))m.set('goal:'+k,{kind:'goal',key:k,value:s.goals[k]??defaults.goals[k]});
+ return m;
+}
+function diffRecords(before,after,importOnly=false){
+ const a=recordMap(before),b=recordMap(after),ops=[];
+ for(const [k,v] of b)if(!a.has(k)||JSON.stringify(a.get(k).value)!==JSON.stringify(v.value))ops.push({...structuredClone(v),id:crypto.randomUUID(),importOnly});
+ if(!importOnly)for(const [k,v] of a)if(!b.has(k)&&v.kind!=='goal')ops.push({kind:v.kind,key:v.key,value:null,id:crypto.randomUUID(),importOnly:false});
+ return ops;
+}
+function applyRecords(base,ops){
+ const m=recordMap(base);
+ for(const o of ops){const k=o.kind+':'+o.key;if(o.value===null)m.delete(k);else m.set(k,{kind:o.kind,key:o.key,value:structuredClone(o.value)})}
+ const out=structuredClone(defaults);
+ for(const v of m.values()){
+  if(v.kind==='entry')out.entries.push(v.value);
+  else if(v.kind==='weight')out.weights.push(v.value);
+  else if(v.kind==='goal'&&Object.hasOwn(F,v.key))out.goals[v.key]=v.value;
+ }
+ return out;
+}
+function readEnvelope(){try{const v=JSON.parse(localStorage.getItem(SYNC_KEY)||'null');return v&&v.state&&Array.isArray(v.ops)&&Number.isSafeInteger(v.revision)?v:null}catch{return null}}
+let envelope=readEnvelope(),storageOK=true,cloudBusy=false,cloudTimer=null,cloudAgain=false,cloudError='',lastCloudOK=false,lastState;
+if(!envelope){
+ envelope={state:structuredClone(state),ops:diffRecords(defaults,state,true),revision:-1};
+ try{localStorage.setItem(SYNC_KEY,JSON.stringify(envelope))}catch{storageOK=false}
+}
+state=structuredClone(envelope.state);lastState=structuredClone(state);
+function cloudStatus(){
+ const n=envelope.ops.length;
+ const msg=!storageOK?'本機儲存失敗，請立即匯出備份':!token?'尚未連線・輸入通行密碼即可同步':cloudError?(n?'尚有 '+n+' 筆待同步・':'')+cloudError:cloudBusy?'同步中…':n?'等待同步（'+n+' 筆變更）':lastCloudOK?'已同步至雲端':'等待雲端確認';
+ for(const id of ['syncStatus','syncStatusSettings'])if($(id))$(id).textContent=msg;
+ if($('syncNow'))$('syncNow').disabled=cloudBusy;
+}
+function storeEnvelope(next){
+ localStorage.setItem(SYNC_KEY,JSON.stringify(next));
+ envelope=next;state=structuredClone(next.state);lastState=structuredClone(state);storageOK=true;
+}
+function persistRecords(){
+ const ops=diffRecords(lastState,state);
+ const latest=readEnvelope()||envelope;
+ const next={...latest,state:applyRecords(latest.state,ops),ops:latest.ops.concat(ops)};
+ try{storeEnvelope(next)}catch(e){storageOK=false;cloudStatus();alert('本機儲存失敗，請立即匯出備份；這筆尚未確認儲存。');throw e}
+ lastCloudOK=false;cloudStatus();requestSync();
+}
+function requestSync(){clearTimeout(cloudTimer);cloudTimer=setTimeout(()=>void syncCloud(),250)}
+async function syncCloud(){
+ if(!token){cloudStatus();return false}
+ if(cloudBusy){cloudAgain=true;return false}
+ cloudBusy=true;cloudError='';cloudStatus();
+ let ok=false;
+ try{
+  // Bound batch length and byte size; server acknowledges unique operation IDs.
+  envelope=readEnvelope()||envelope;
+  const ops=[];let size=0;
+  for(const o of envelope.ops){const n=JSON.stringify(o).length;if(ops.length&&(ops.length>=40||size+n>450000))break;ops.push(o);size+=n}
+  const r=await api('sync','POST',{since:envelope.revision,ops});
+  if(!Number.isSafeInteger(r.revision)||!Array.isArray(r.ack)||!(r.rows===null||Array.isArray(r.rows)))throw Error('雲端回應格式錯誤');
+  const latest=readEnvelope()||envelope,acked=new Set(r.ack),pending=latest.ops.filter(o=>!acked.has(o.id));
+  const snapshot=r.rows!==null&&r.revision>=latest.revision;
+  const base=snapshot?applyRecords(defaults,r.rows):latest.state;
+  const next={state:applyRecords(base,pending),ops:pending,revision:Math.max(latest.revision,r.revision)};
+  const oldGoals=JSON.stringify(state.goals);
+  try{storeEnvelope(next)}catch(e){storageOK=false;throw Error('無法儲存同步結果，請匯出備份')}
+  lastCloudOK=true;ok=true;render();
+  if(oldGoals!==JSON.stringify(state.goals)&&!$('goals').contains(document.activeElement))goals();
+  if(pending.length)cloudAgain=true;
+  void refreshJobs();
+ }catch(e){cloudError=navigator.onLine?'同步未完成：'+e.message:'離線中・恢復網路後自動同步';lastCloudOK=false}
+ finally{cloudBusy=false;cloudStatus();if(cloudAgain){cloudAgain=false;if(ok)requestSync()}}
+ return ok;
+}
+function recordPending(id){return envelope.ops.some(o=>o.kind==='entry'&&o.key===id)}
+window.addEventListener('online',()=>void syncCloud());
+window.addEventListener('pageshow',()=>void syncCloud());
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)void syncCloud()});
+window.addEventListener('storage',e=>{if(e.key!==SYNC_KEY||!e.newValue)return;const latest=readEnvelope();if(!latest)return;const oldGoals=JSON.stringify(state.goals);envelope=latest;state=structuredClone(latest.state);lastState=structuredClone(state);render();if(oldGoals!==JSON.stringify(state.goals)&&!$('goals').contains(document.activeElement))goals();cloudStatus();if(latest.ops.length)requestSync()});
+setInterval(()=>{if(!document.hidden&&token)void syncCloud()},30000);
+
 function total(d){const items=state.entries.filter(x=>x.day===d).flatMap(x=>x.items);return Object.fromEntries(Object.keys(F).map(k=>[k,{v:round(items.reduce((s,x)=>s+(x[k]??0),0)),unknown:items.some(x=>x[k]==null)}]))}
 function bar(k,t){let a=t[k],g=state.goals[k]||defaults.goals[k];return `<div class="barrow"><div class="between"><span>${F[k][0]}${a.unknown?' *':''}</span><b>${a.v} / ${g} ${F[k][1]}</b></div><div class="bar"><i style="width:${Math.min(100,a.v/g*100)}%"></i></div></div>`}
 function render(){ renderJobs(); $('day').value=day;const t=total(day),g=state.goals.kcal; $('totals').innerHTML=`<div class="hero"><div class="ring" style="--p:${Math.min(100,t.kcal.v/g*100)}%"><div><strong>${Math.round(t.kcal.v/g*100)}%</strong><small>熱量進度</small></div></div><div><small>已攝取${t.kcal.unknown?'（部分未知）':''}</small><strong class="big">${t.kcal.v}</strong><small>/ ${g} kcal · ${t.kcal.v<=g?'剩餘 '+round(g-t.kcal.v):'超過 '+round(t.kcal.v-g)}</small></div></div>${['protein','carbs','fat','sugar','sodium','fiber'].map(k=>bar(k,t)).join('')}<p class="muted">* 有未知數值，合計僅包含已知資料。糖為總糖；糖與鈉參考值不是必須吃滿的目標。</p>`;let es=state.entries.filter(x=>x.day===day);$('count').textContent=es.length+' 筆';$('entries').innerHTML=es.length?es.map(e=>`<div class="entry"><div><small>${esc(e.meal)} · ${e.source==='label'?'營養標示':e.source==='manual'?'手動':'估算'}${e.model?' · '+esc(e.model):''}</small><strong>${e.items.map(i=>esc(i.name)).join('＋')}</strong><small>${round(e.items.reduce((s,i)=>s+(i.kcal??0),0))} kcal · 蛋白質 ${round(e.items.reduce((s,i)=>s+(i.protein??0),0))} g${e.items.some(i=>i.kcal==null||i.protein==null)?'（部分未知）':''}</small></div><div class="tools"><button data-edit="${esc(e.id)}">修改</button><button data-del="${esc(e.id)}">刪除</button></div></div>`).join(''):'<div class="empty">還沒有飲食紀錄，拍下第一餐吧！</div>';$('favorites').innerHTML=favorite.map((f,i)=>`<button data-fav="${i}">＋ ${esc(f.name)}</button>`).join('');$('week').innerHTML=Array.from({length:7},(_,i)=>{let d=offset(date(),i-6),t=total(d);return `<div class="weekrow"><span>${d.slice(5)}</span><div class="bar"><i style="width:${Math.min(100,t.kcal.v/g*100)}%"></i></div><span>${t.kcal.v} kcal<br>${t.protein.v} g 蛋白質${t.kcal.unknown||t.protein.unknown?' *':''}</span></div>`}).join('');$('bodylist').innerHTML=[...state.weights].sort((a,b)=>b.day.localeCompare(a.day)).map(w=>`<div class="entry"><div>${esc(w.day)}<br><small>體重 ${esc(w.weight??'—')} kg · 腰圍 ${esc(w.waist??'—')} cm</small></div><button data-bodydel="${esc(w.day)}">刪除</button></div>`).join('')||'<p class="muted">尚無紀錄</p>'}
@@ -10,7 +94,7 @@ function goals(){ $('goals').innerHTML=Object.keys(F).map(k=>`<label>${F[k][0]} 
 function openEditor(m,e=null,f=null){reviewId=null;mode=m;editing=e?.id||null;draft=e?structuredClone(e.items):f?[structuredClone(f)]:[blank()];source=e?.source||f?.source||'manual';note=e?.note||'';photoData=null;$('editTitle').textContent=e?'修改飲食':m==='manual'?'新增飲食':'AI 飲食辨識';$('aiTools').hidden=m==='manual';$('preview').hidden=true;$('preview').removeAttribute('src');$('description').value='';$('aiStatus').textContent='';$('runAI').disabled=false;$('runAI').textContent=m==='label'?'開始讀取營養標示':'開始 AI 辨識';$('editItems').hidden=m!=='manual';$('addItem').hidden=m!=='manual';$('save').hidden=m!=='manual';busy=false;$('meal').value=e?.meal||(['早餐','午餐','晚餐','點心'][new Date().getHours()<11?0:new Date().getHours()<15?1:new Date().getHours()<21?2:3]);drawDraft();$('editor').showModal()}
 function drawDraft(){ $('editItems').innerHTML=draft.map((x,i)=>`<div class="editcard" data-item="${i}"><div class="between"><b>食物 ${i+1}</b><button data-remove="${i}" class="sub">移除</button></div><label>食物名稱<input data-key="name" value="${esc(x.name)}" placeholder="例：雞腿便當"></label><label>份量<input data-key="portion" value="${esc(x.portion)}" placeholder="例：1 份"></label><div class="nums">${Object.keys(F).map(k=>`<label>${F[k][0]} (${F[k][1]})<input data-key="${k}" type="number" min="0" max="100000" step="any" placeholder="未知" value="${esc(x[k])}"></label>`).join('')}</div></div>`).join('');$('note').textContent=note+(source==='estimate'?'　營養估算，請確認份量。':'')}
 $('editItems').oninput=e=>{let el=e.target,k=el.dataset.key;if(!k)return;let i=+el.closest('[data-item]').dataset.item;draft[i][k]=k==='name'||k==='portion'?el.value:el.value===''?null:Number(el.value)};
-$('editItems').onclick=e=>{if(e.target.dataset.remove!==undefined){draft.splice(+e.target.dataset.remove,1);drawDraft()}};$('addItem').onclick=()=>{draft.push(blank());drawDraft()};$('close').onclick=()=>{$('editor').close()};$('editor').addEventListener('cancel',e=>{if(busy)e.preventDefault()});$('save').onclick=()=>{if(busy)return;let items=draft.filter(x=>x.name.trim());if(!items.length)return toast('請輸入食物名稱');if(items.some(x=>Object.keys(F).some(k=>x[k]!==null&&(!Number.isFinite(x[k])||x[k]<0||x[k]>100000))))return toast('營養數值不正確');let old=state.entries.find(x=>x.id===editing);let pending=jobs.find(x=>x.id===reviewId);let e={id:editing||pending?.id||crypto.randomUUID(),day:old?.day||pending?.day||day,meal:$('meal').value,source,note,items,...(pending?.result?.model?{model:pending.result.model}:old?.model?{model:old.model}:{})};state.entries=state.entries.filter(x=>x.id!==e.id).concat(e);persist();if(pending){jobs=jobs.filter(x=>x.id!==pending.id);jobInputs.delete(pending.id);if(pending.remote)void dismissRemote(pending.id);saveJobs()}reviewId=null;$('editor').close();toast('已儲存')};
+$('editItems').onclick=e=>{if(e.target.dataset.remove!==undefined){draft.splice(+e.target.dataset.remove,1);drawDraft()}};$('addItem').onclick=()=>{draft.push(blank());drawDraft()};$('close').onclick=()=>{$('editor').close()};$('editor').addEventListener('cancel',e=>{if(busy)e.preventDefault()});$('save').onclick=()=>{if(busy)return;let items=draft.filter(x=>x.name.trim());if(!items.length)return toast('請輸入食物名稱');if(items.some(x=>Object.keys(F).some(k=>x[k]!==null&&(!Number.isFinite(x[k])||x[k]<0||x[k]>100000))))return toast('營養數值不正確');let old=state.entries.find(x=>x.id===editing);let pending=jobs.find(x=>x.id===reviewId);let e={id:editing||pending?.id||crypto.randomUUID(),day:old?.day||pending?.day||day,meal:$('meal').value,source,note,items,...(pending?.result?.model?{model:pending.result.model}:old?.model?{model:old.model}:{})};state.entries=state.entries.filter(x=>x.id!==e.id).concat(e);persist();if(pending){jobs=jobs.filter(x=>x.id!==pending.id);jobInputs.delete(pending.id);/* Cloud transaction dismisses the confirmed job only after the meal is saved. */saveJobs()}reviewId=null;$('editor').close();toast('已儲存')};
 $('entries').onclick=e=>{let id=e.target.dataset.edit;if(id)openEditor('manual',state.entries.find(x=>x.id===id));id=e.target.dataset.del;if(id&&confirm('刪除此餐紀錄？')){state.entries=state.entries.filter(x=>x.id!==id);persist()}};$('favorites').onclick=e=>{if(e.target.dataset.fav!==undefined)openEditor('manual',null,favorite[+e.target.dataset.fav])};$('manualBtn').onclick=()=>openEditor('manual');$('textBtn').onclick=()=>openEditor('text');function choosePhoto(m){photoMode=m;$('photo').value='';$('photo').click()}$('photoBtn').onclick=()=>choosePhoto('photo');$('labelBtn').onclick=()=>choosePhoto('label');
 async function resize(file){const u=URL.createObjectURL(file);try{const img=new Image();img.src=u;await img.decode();let max=photoMode==='label'?1500:1100,c=document.createElement('canvas'),url='';for(let attempt=0;attempt<4;attempt++){let scale=Math.min(1,max/Math.max(img.width,img.height));c.width=Math.max(1,Math.round(img.width*scale));c.height=Math.max(1,Math.round(img.height*scale));let ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(img,0,0,c.width,c.height);url=c.toDataURL('image/jpeg',photoMode==='label'?0.82:0.75);if(url.length<450000)break;max=Math.round(max*0.75)}if(url.length>1500000)throw Error('照片太大');return {mime:'image/jpeg',data:url.split(',')[1],url}}finally{URL.revokeObjectURL(u)}}$('photo').onchange=async()=>{if(!$('photo').files[0])return;try{const p=await resize($('photo').files[0]);openEditor(photoMode);photoData={mime:p.mime,data:p.data};$('preview').src=p.url;$('preview').hidden=false}catch{toast('照片無法讀取，請改用 JPEG 或 PNG')}};
 let token=localStorage.getItem('fitlog-token')||'';$('token').value=token;async function api(path,method='GET',data){if(!token)throw Error('請先到設定輸入 App 通行密碼');const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),145000);try{let r;try{r=await fetch('/api/'+path,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},cache:'no-store',signal:controller.signal,...(data?{body:JSON.stringify(data)}:{})})}catch(e){throw Error(controller.signal.aborted?'請求超過時間，請重新辨識':'連線中斷（'+e.message+'），請確認網路後重試')}let j;try{j=await r.json()}catch{throw Error('後端 HTTP '+r.status+'（非 JSON 回應），請確認 Cloudflare 部署及 Logs')};if(!r.ok)throw Error(j.error||'HTTP '+r.status);return j}finally{clearTimeout(timer)}}
@@ -39,7 +123,7 @@ async function refreshJobs(){
   jobs=local.concat(incoming.filter(x=>!dismissed.includes(x.id)&&!state.entries.some(e=>e.id===x.id)));
   for(const x of incoming){if(x.status==='ready'&&['queued','running','uploading'].includes(before.get(x.id)))toast('雲端辨識完成，請到首頁確認');if(['queued','running','ready','failed'].includes(x.status))jobInputs.delete(x.id)}
   saveJobs();$('jobStatus').textContent='雲端辨識已連線';
-  for(const id of [...new Set([...dismissed,...incoming.filter(x=>state.entries.some(e=>e.id===x.id)).map(x=>x.id)])])void dismissRemote(id);
+  for(const id of [...new Set([...dismissed,...incoming.filter(x=>state.entries.some(e=>e.id===x.id)&&!recordPending(x.id)&&envelope.revision>=0).map(x=>x.id)])])void dismissRemote(id);
  }catch(e){$('jobStatus').textContent='雲端任務：'+e.message}finally{syncing=false}
 }
 async function uploadJob(task,input){
@@ -93,6 +177,11 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refre
 window.addEventListener('pageshow',()=>void refreshJobs());
 let lastPoll=0;setInterval(()=>{if(document.hidden||!token)return;const active=jobs.some(x=>x.remote&&['queued','running','uploading'].includes(x.status));if(active||Date.now()-lastPoll>=20000){lastPoll=Date.now();void refreshJobs()}},5000);
 function setDay(d){if(!d)return;day=d;render()}$('day').onchange=e=>setDay(e.target.value);$('prev').onclick=()=>setDay(offset(day,-1));$('next').onclick=()=>setDay(offset(day,1));$('today').onclick=()=>setDay(date());$('bodydate').value=date();$('bodyform').onsubmit=e=>{e.preventDefault();let d=$('bodydate').value,w=$('weight').value===''?null:+$('weight').value,z=$('waist').value===''?null:+$('waist').value;if(w===null&&z===null)return toast('請輸入體重或腰圍');let old=state.weights.find(x=>x.day===d);state.weights=state.weights.filter(x=>x.day!==d).concat({day:d,weight:w??old?.weight??null,waist:z??old?.waist??null});persist();toast('已儲存')};$('bodylist').onclick=e=>{let d=e.target.dataset.bodydel;if(d&&confirm('刪除這筆體態紀錄？')){state.weights=state.weights.filter(x=>x.day!==d);persist()}};$('goals').onsubmit=e=>{e.preventDefault();state.goals=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,+v]));persist();toast('目標已更新')};
-$('connect').onclick=async()=>{token=$('token').value.trim();localStorage.setItem('fitlog-token',token);rev=null;try{let r=await api('status');$('status').textContent=`AI：${r.ai?'已設定':'未設定'}；雲端資料庫：${r.cloud?'已設定':'未設定'}；背景辨識：${r.background?'已啟用':'未啟用'}`;if(r.background)void refreshJobs();if(r.cloud){let x=await api('state');rev=x.revision}}catch(e){$('status').textContent=e.message}};$('pull').onclick=async()=>{try{let r=await api('state');if(r.state&&confirm('以雲端紀錄取代本機？建議先匯出備份。')){state=validate(r.state);rev=r.revision;persist();goals();toast('已下載')}else if(!r.state){rev=0;toast('雲端尚無紀錄')}}catch(e){toast(e.message)}};$('push').onclick=async()=>{try{if(rev===null){let r=await api('state');rev=r.revision}if(!confirm('將本機紀錄上傳並取代目前雲端版本？'))return;let r=await api('state','PUT',{state,revision:rev});rev=r.revision;toast('已同步至雲端')}catch(e){toast(e.message)}};
-function validate(s){if(!s||!Array.isArray(s.entries)||!Array.isArray(s.weights)||!s.goals||s.entries.some(e=>typeof e.id!=='string'||typeof e.day!=='string'||!Array.isArray(e.items)||e.items.some(i=>typeof i.name!=='string'||Object.keys(F).some(k=>i[k]!=null&&(typeof i[k]!=='number'||!Number.isFinite(i[k])||i[k]<0))))||s.weights.some(w=>typeof w.day!=='string'))throw Error('備份格式錯誤');s.goals=Object.fromEntries(Object.keys(F).map(k=>[k,Number.isFinite(s.goals[k])&&s.goals[k]>0?s.goals[k]:defaults.goals[k]]));return s}$('export').onclick=()=>{let a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}));a.href=url;a.download='fitlog-'+date()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};$('importBtn').onclick=()=>$('import').click();$('import').onchange=async()=>{try{let s=validate(JSON.parse(await $('import').files[0].text()));if(confirm('以備份取代本機紀錄？')){state=s;persist();goals();toast('已匯入')}}catch(e){toast(e.message)}finally{$('import').value=''}};
-document.querySelector('nav').onclick=e=>{let b=e.target.closest('[data-page]');if(!b)return;for(let x of ['home','trends','settings'])$(x).hidden=x!==b.dataset.page;document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));$('heading').textContent={home:'今日營養',trends:'紀錄與趨勢',settings:'個人設定'}[b.dataset.page]};goals();saveJobs();render();void refreshJobs();if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+$('connect').onclick=async()=>{
+ token=$('token').value.trim();localStorage.setItem('fitlog-token',token);rev=null;lastCloudOK=false;cloudStatus();
+ try{const r=await api('status');$('status').textContent='AI：'+(r.ai?'已設定':'未設定')+'；自動雲端同步：'+(r.autosync?'已啟用':'未啟用')+'；背景辨識：'+(r.background?'已啟用':'未啟用');if(r.background)void refreshJobs();if(r.autosync)void syncCloud()}
+ catch(e){$('status').textContent=e.message;cloudStatus()}
+};
+$('syncNow').onclick=()=>void syncCloud();
+function validate(s){if(!s||!Array.isArray(s.entries)||!Array.isArray(s.weights)||!s.goals||s.entries.some(e=>typeof e.id!=='string'||typeof e.day!=='string'||!Array.isArray(e.items)||e.items.some(i=>typeof i.name!=='string'||Object.keys(F).some(k=>i[k]!=null&&(typeof i[k]!=='number'||!Number.isFinite(i[k])||i[k]<0))))||s.weights.some(w=>typeof w.day!=='string'))throw Error('備份格式錯誤');s.goals=Object.fromEntries(Object.keys(F).map(k=>[k,Number.isFinite(s.goals[k])&&s.goals[k]>0?s.goals[k]:defaults.goals[k]]));return s}$('export').onclick=()=>{let a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}));a.href=url;a.download='fitlog-'+date()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};$('importBtn').onclick=()=>$('import').click();$('import').onchange=async()=>{try{let s=validate(JSON.parse(await $('import').files[0].text()));if(confirm('匯入備份並合併到現有紀錄？同一筆 ID 以備份內容為準，其他紀錄保留；營養目標也會更新。')){state=applyRecords(state,[...recordMap(s).values()]);persist();goals();toast('已合併備份')}}catch(e){toast(e.message)}finally{$('import').value=''}};
+document.querySelector('nav').onclick=e=>{let b=e.target.closest('[data-page]');if(!b)return;for(let x of ['home','trends','settings'])$(x).hidden=x!==b.dataset.page;document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));$('heading').textContent={home:'今日營養',trends:'紀錄與趨勢',settings:'個人設定'}[b.dataset.page]};goals();saveJobs();render();cloudStatus();void syncCloud();void refreshJobs();if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
