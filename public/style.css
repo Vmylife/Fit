@@ -3,3 +3,5 @@
 .job>div:first-child{min-width:0;overflow-wrap:anywhere}.job .tools{flex-wrap:wrap;justify-content:flex-end;max-width:110px}.spinner{display:inline-block;width:13px;height:13px;border:2px solid #d9e5db;border-top-color:#236344;border-radius:50%;animation:spin .9s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
 
 .entrytools{flex-wrap:wrap;justify-content:flex-end;max-width:130px;flex-shrink:0}.entry>div:first-child{min-width:0;overflow-wrap:anywhere}#leftRows label{background:#f3f5f0;border-radius:12px;padding:12px}#leftSummary{line-height:1.8}
+
+.recpanel #recommendBtn{width:100%}.recpanel #recommendGap{font-weight:600;line-height:1.5;margin:5px 0 12px}.recpanel #recommendPending{margin-bottom:0}.recmetrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.recmetrics b{display:block;font-size:15px}.recoption{margin-top:12px}.recoption p,.recoption li{font-size:14px;line-height:1.6;overflow-wrap:anywhere}.recoption ul{padding-left:22px}
