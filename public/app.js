@@ -35,7 +35,7 @@ async function refreshJobs(){
  try{
   const r=await api('jobs');const incoming=r.jobs||[];
   const before=new Map(jobs.map(x=>[x.id,x.status]));
-  const local=jobs.filter(x=>!x.remote||(x.status==='uploading'||(x.status==='failed'&&jobInputs.has(x.id)))).filter(x=>!incoming.some(y=>y.id===x.id));
+  const local=jobs.filter(x=>!incoming.some(y=>y.id===x.id)).filter(x=>!x.remote||x.status==='uploading'||x.status==='failed'||(['queued','running'].includes(x.status)&&Date.now()-(x.acceptedAt||0)<30000));for(const x of local){if(x.remote&&x.status==='uploading'&&!jobInputs.has(x.id)){x.status='failed';x.error='上次上傳未收到雲端確認，請重新選照片或輸入文字。'}}
   jobs=local.concat(incoming.filter(x=>!dismissed.includes(x.id)&&!state.entries.some(e=>e.id===x.id)));
   for(const x of incoming){if(x.status==='ready'&&['queued','running','uploading'].includes(before.get(x.id)))toast('雲端辨識完成，請到首頁確認');if(['queued','running','ready','failed'].includes(x.status))jobInputs.delete(x.id)}
   saveJobs();$('jobStatus').textContent='雲端辨識已連線';
@@ -48,7 +48,7 @@ async function uploadJob(task,input){
   const r=await api('jobs','POST',{id:task.id,day:task.day,meal:task.meal,mode:task.mode,input});
   if(!r.accepted)throw Error('伺服器未確認收到任務');
   const current=jobs.find(x=>x.id===task.id);
-  if(current&&current.status==='uploading')current.status=r.status||'queued';
+  if(current&&current.status==='uploading'){current.status=r.status==='ready'?'queued':r.status||'queued';current.acceptedAt=Date.now();}
   jobInputs.delete(task.id);saveJobs();toast('已交給雲端，現在可以關閉 App');void refreshJobs();
  }catch(e){
   const current=jobs.find(x=>x.id===task.id);
@@ -85,7 +85,7 @@ $('runAI').onclick=runAI;
 $('refreshJobs').onclick=()=>void refreshJobs();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)void refreshJobs()});
 window.addEventListener('pageshow',()=>void refreshJobs());
-setInterval(()=>{if(!document.hidden&&token&&jobs.some(x=>x.remote&&['queued','running','uploading'].includes(x.status)))void refreshJobs()},5000);
+let lastPoll=0;setInterval(()=>{if(document.hidden||!token)return;const active=jobs.some(x=>x.remote&&['queued','running','uploading'].includes(x.status));if(active||Date.now()-lastPoll>=20000){lastPoll=Date.now();void refreshJobs()}},5000);
 function setDay(d){if(!d)return;day=d;render()}$('day').onchange=e=>setDay(e.target.value);$('prev').onclick=()=>setDay(offset(day,-1));$('next').onclick=()=>setDay(offset(day,1));$('today').onclick=()=>setDay(date());$('bodydate').value=date();$('bodyform').onsubmit=e=>{e.preventDefault();let d=$('bodydate').value,w=$('weight').value===''?null:+$('weight').value,z=$('waist').value===''?null:+$('waist').value;if(w===null&&z===null)return toast('請輸入體重或腰圍');let old=state.weights.find(x=>x.day===d);state.weights=state.weights.filter(x=>x.day!==d).concat({day:d,weight:w??old?.weight??null,waist:z??old?.waist??null});persist();toast('已儲存')};$('bodylist').onclick=e=>{let d=e.target.dataset.bodydel;if(d&&confirm('刪除這筆體態紀錄？')){state.weights=state.weights.filter(x=>x.day!==d);persist()}};$('goals').onsubmit=e=>{e.preventDefault();state.goals=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,+v]));persist();toast('目標已更新')};
 $('connect').onclick=async()=>{token=$('token').value.trim();localStorage.setItem('fitlog-token',token);rev=null;try{let r=await api('status');$('status').textContent=`AI：${r.ai?'已設定':'未設定'}；雲端資料庫：${r.cloud?'已設定':'未設定'}；背景辨識：${r.background?'已啟用':'未啟用'}`;if(r.background)void refreshJobs();if(r.cloud){let x=await api('state');rev=x.revision}}catch(e){$('status').textContent=e.message}};$('pull').onclick=async()=>{try{let r=await api('state');if(r.state&&confirm('以雲端紀錄取代本機？建議先匯出備份。')){state=validate(r.state);rev=r.revision;persist();goals();toast('已下載')}else if(!r.state){rev=0;toast('雲端尚無紀錄')}}catch(e){toast(e.message)}};$('push').onclick=async()=>{try{if(rev===null){let r=await api('state');rev=r.revision}if(!confirm('將本機紀錄上傳並取代目前雲端版本？'))return;let r=await api('state','PUT',{state,revision:rev});rev=r.revision;toast('已同步至雲端')}catch(e){toast(e.message)}};
 function validate(s){if(!s||!Array.isArray(s.entries)||!Array.isArray(s.weights)||!s.goals||s.entries.some(e=>typeof e.id!=='string'||typeof e.day!=='string'||!Array.isArray(e.items)||e.items.some(i=>typeof i.name!=='string'||Object.keys(F).some(k=>i[k]!=null&&(typeof i[k]!=='number'||!Number.isFinite(i[k])||i[k]<0))))||s.weights.some(w=>typeof w.day!=='string'))throw Error('備份格式錯誤');s.goals=Object.fromEntries(Object.keys(F).map(k=>[k,Number.isFinite(s.goals[k])&&s.goals[k]>0?s.goals[k]:defaults.goals[k]]));return s}$('export').onclick=()=>{let a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}));a.href=url;a.download='fitlog-'+date()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};$('importBtn').onclick=()=>$('import').click();$('import').onchange=async()=>{try{let s=validate(JSON.parse(await $('import').files[0].text()));if(confirm('以備份取代本機紀錄？')){state=s;persist();goals();toast('已匯入')}}catch(e){toast(e.message)}finally{$('import').value=''}};

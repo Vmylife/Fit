@@ -49,9 +49,9 @@ export class AnalysisJobs {
   return [...this.sql.exec("SELECT id,day,meal,mode,status,result,error,created,updated FROM jobs WHERE status!='deleted' ORDER BY created DESC LIMIT 100")].map(x=>({...x,result:x.result?JSON.parse(x.result):null,remote:true}));
  }
  cleanup(now=Date.now()){
-  this.sql.exec("DELETE FROM jobs WHERE status IN ('ready','failed','deleted') AND updated<?",now-JOB_TTL);
+  this.sql.exec("DELETE FROM jobs WHERE status IN ('ready','failed','deleted') AND updated<=?",now-JOB_TTL);
  }
- async schedule(){
+ async schedule(){return this.ctx.blockConcurrencyWhile(async()=>{
   const now=Date.now();
   const running=[...this.sql.exec("SELECT MIN(updated) AS t FROM jobs WHERE status='running'")][0]?.t;
   const queued=[...this.sql.exec("SELECT COUNT(*) AS n FROM jobs WHERE status='queued'")][0]?.n;
@@ -60,7 +60,7 @@ export class AnalysisJobs {
   if(next==null){await this.ctx.storage.deleteAlarm();return}
   const current=await this.ctx.storage.getAlarm();
   if(current===null||current!==next)await this.ctx.storage.setAlarm(next);
- }
+ });}
  async fetch(req){
   const u=new URL(req.url),method=req.method;
   try{
