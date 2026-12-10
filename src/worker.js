@@ -36,4 +36,86 @@ async function analyze(env,body){
  }
  return json({error:'AI 辨識失敗：'+errors.join('；')+'。可重新辨識或手動記錄。'},502);
 }
-export default {async fetch(req,env){const u=new URL(req.url);if(!u.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.APP_TOKEN)return json({error:'請先設定 APP_TOKEN'},503);if(req.headers.get('Authorization')!==`Bearer ${env.APP_TOKEN}`)return json({error:'App 通行密碼錯誤'},401);try{if(u.pathname==='/api/status'&&req.method==='GET')return json({ai:!!env.GEMINI_API_KEY,cloud:!!env.DB});if(u.pathname==='/api/analyze'&&req.method==='POST'){if(Number(req.headers.get('content-length'))>4000000)return json({error:'照片過大'},413);const raw=await req.text();if(raw.length>4000000)return json({error:'照片過大'},413);return await analyze(env,JSON.parse(raw));}if(u.pathname==='/api/state'&&env.DB){if(req.method==='GET'){const r=await env.DB.prepare('SELECT data, revision FROM app_state WHERE id=1').first();return json(r?{state:JSON.parse(r.data),revision:r.revision}:{state:null,revision:0});}if(req.method==='PUT'){const raw=await req.text();if(raw.length>1500000)return json({error:'資料過大，請匯出備份'},413);const {state,revision}=JSON.parse(raw);if(!state||!Array.isArray(state.entries)||!Array.isArray(state.weights)||!state.goals||!Number.isInteger(revision))return json({error:'格式錯誤'},400);let r;if(revision===0)r=await env.DB.prepare('INSERT OR IGNORE INTO app_state(id,data,revision) VALUES(1,?,1)').bind(JSON.stringify(state)).run();else r=await env.DB.prepare('UPDATE app_state SET data=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify(state),revision).run();return r.meta.changes?json({revision:revision+1}):json({error:'雲端有較新資料，請先下載或備份'},409);}}return json({error:'功能未設定'},404);}catch(e){console.warn('Worker request failed',e.name);return json({error:'後端處理失敗（'+e.name+'），請重新嘗試'},500);}}};
+export default {async fetch(req,env){const u=new URL(req.url);if(!u.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.APP_TOKEN)return json({error:'請先設定 APP_TOKEN'},503);if(req.headers.get('Authorization')!==`Bearer ${env.APP_TOKEN}`)return json({error:'App 通行密碼錯誤'},401);try{if(u.pathname==='/api/status'&&req.method==='GET')return json({ai:!!env.GEMINI_API_KEY,cloud:!!env.DB,background:!!env.AI_JOBS});if(u.pathname==='/api/jobs'||u.pathname.startsWith('/api/jobs/')){if(!env.AI_JOBS)return json({error:'雲端背景辨識尚未完成部署'},503);return await env.AI_JOBS.get(env.AI_JOBS.idFromName('fitlog-personal-v1')).fetch(req);}if(u.pathname==='/api/analyze'&&req.method==='POST'){if(Number(req.headers.get('content-length'))>4000000)return json({error:'照片過大'},413);const raw=await req.text();if(raw.length>4000000)return json({error:'照片過大'},413);return await analyze(env,JSON.parse(raw));}if(u.pathname==='/api/state'&&env.DB){if(req.method==='GET'){const r=await env.DB.prepare('SELECT data, revision FROM app_state WHERE id=1').first();return json(r?{state:JSON.parse(r.data),revision:r.revision}:{state:null,revision:0});}if(req.method==='PUT'){const raw=await req.text();if(raw.length>1500000)return json({error:'資料過大，請匯出備份'},413);const {state,revision}=JSON.parse(raw);if(!state||!Array.isArray(state.entries)||!Array.isArray(state.weights)||!state.goals||!Number.isInteger(revision))return json({error:'格式錯誤'},400);let r;if(revision===0)r=await env.DB.prepare('INSERT OR IGNORE INTO app_state(id,data,revision) VALUES(1,?,1)').bind(JSON.stringify(state)).run();else r=await env.DB.prepare('UPDATE app_state SET data=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify(state),revision).run();return r.meta.changes?json({revision:revision+1}):json({error:'雲端有較新資料，請先下載或備份'},409);}}return json({error:'功能未設定'},404);}catch(e){console.warn('Worker request failed',e.name);return json({error:'後端處理失敗（'+e.name+'），請重新嘗試'},500);}}};
+
+const JOB_TTL=7*86400000,LEASE=180000;
+const isJobId=id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+export class AnalysisJobs {
+ constructor(ctx,env){
+  this.ctx=ctx;this.env=env;this.sql=ctx.storage.sql;
+  this.sql.exec("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, day TEXT NOT NULL, meal TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL, input TEXT, result TEXT, error TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0)");
+ }
+ list(){
+  return [...this.sql.exec("SELECT id,day,meal,mode,status,result,error,created,updated FROM jobs WHERE status!='deleted' ORDER BY created DESC LIMIT 100")].map(x=>({...x,result:x.result?JSON.parse(x.result):null,remote:true}));
+ }
+ cleanup(now=Date.now()){
+  this.sql.exec("DELETE FROM jobs WHERE status IN ('ready','failed','deleted') AND updated<?",now-JOB_TTL);
+ }
+ async schedule(){
+  const now=Date.now();
+  const running=[...this.sql.exec("SELECT MIN(updated) AS t FROM jobs WHERE status='running'")][0]?.t;
+  const queued=[...this.sql.exec("SELECT COUNT(*) AS n FROM jobs WHERE status='queued'")][0]?.n;
+  const oldest=[...this.sql.exec("SELECT MIN(updated) AS t FROM jobs WHERE status IN ('ready','failed','deleted')")][0]?.t;
+  const next=running!=null?Math.max(now+100,running+LEASE):queued?now+100:oldest!=null?Math.max(now+100,oldest+JOB_TTL):null;
+  if(next==null){await this.ctx.storage.deleteAlarm();return}
+  const current=await this.ctx.storage.getAlarm();
+  if(current===null||current!==next)await this.ctx.storage.setAlarm(next);
+ }
+ async fetch(req){
+  const u=new URL(req.url),method=req.method;
+  try{
+   if(!this.env.APP_TOKEN||req.headers.get('Authorization')!=='Bearer '+this.env.APP_TOKEN)return json({error:'App 通行密碼錯誤'},401);
+   this.cleanup();
+   if(u.pathname==='/api/jobs'&&method==='GET')return json({jobs:this.list(),background:true});
+   if(u.pathname==='/api/jobs'&&method==='POST'){
+    if(!this.env.GEMINI_API_KEY)return json({error:'尚未設定 GEMINI_API_KEY'},503);
+    if(Number(req.headers.get('content-length'))>2000000)return json({error:'照片過大'},413);
+    const raw=await req.text();if(raw.length>2000000)return json({error:'照片過大'},413);
+    const x=JSON.parse(raw),input=x.input||{},image=input.image,text=String(input.text||'').slice(0,2000);
+    if(!isJobId(x.id)||!/^\d{4}-\d{2}-\d{2}$/.test(x.day)||!['早餐','午餐','晚餐','點心'].includes(x.meal)||!['photo','label','text'].includes(x.mode))return json({error:'任務格式不符'},400);
+    if(!text&&!image)return json({error:'請提供照片或文字'},400);
+    if(image&&(!['image/jpeg','image/png','image/webp'].includes(image.mime)||typeof image.data!=='string'||image.data.length>1800000||!/^[A-Za-z0-9+/=]+$/.test(image.data)))return json({error:'照片格式或大小不符'},400);
+    const existing=[...this.sql.exec('SELECT status FROM jobs WHERE id=?',x.id)][0];
+    if(existing){if(existing.status==='deleted')return json({error:'這筆任務已移除'},409);await this.schedule();return json({accepted:true,id:x.id,status:existing.status},202)}
+    const active=[...this.sql.exec("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')")][0].n;
+    const count=[...this.sql.exec("SELECT COUNT(*) AS n FROM jobs WHERE status!='deleted'")][0].n;
+    if(active>=5||count>=100)return json({error:'任務已滿，請先確認或移除舊任務'},429);
+    const now=Date.now();
+    // Persist a wake-up before acknowledging a new job; storage output gate commits before reply.
+    await this.ctx.storage.setAlarm(Math.min((await this.ctx.storage.getAlarm())??(now+100),now+100));
+    this.sql.exec("INSERT OR IGNORE INTO jobs(id,day,meal,mode,status,input,created,updated) VALUES (?,?,?,?,'queued',?,?,?)",x.id,x.day,x.meal,x.mode,JSON.stringify({text,image:image||null,mode:x.mode==='label'?'label':'precise'}),now,now);
+    await this.schedule();
+    return json({accepted:true,id:x.id,status:'queued'},202);
+   }
+   const id=u.pathname.slice('/api/jobs/'.length);
+   if(u.pathname.startsWith('/api/jobs/')&&isJobId(id)&&method==='DELETE'){
+    const row=[...this.sql.exec("SELECT status FROM jobs WHERE id=?",id)][0];
+    if(row?.status==='running'||row?.status==='queued')return json({error:'任務處理中，請完成後再移除'},409);
+    if(row)this.sql.exec("UPDATE jobs SET status='deleted',input=NULL,result=NULL,error=NULL,updated=? WHERE id=?",Date.now(),id);
+    await this.schedule();return json({ok:true});
+   }
+   return json({error:'找不到任務操作'},404);
+  }catch(e){console.warn('Job API',e.name);return json({error:'雲端任務服務暫時異常，請重試'},503)}
+ }
+ async alarm(){
+  const now=Date.now();this.cleanup(now);
+  // A crashed invocation can be retried once; a second stale lease is shown as failed.
+  this.sql.exec("UPDATE jobs SET status='failed',input=NULL,error='雲端執行中斷，請重新上傳',updated=? WHERE status='running' AND updated<=? AND tries>=2",now,now-LEASE);
+  this.sql.exec("UPDATE jobs SET status='queued',updated=? WHERE status='running' AND updated<=? AND tries<2",now,now-LEASE);
+  if([...this.sql.exec("SELECT id FROM jobs WHERE status='running' LIMIT 1")].length){await this.schedule();return}
+  const job=[...this.sql.exec("SELECT id,input,tries FROM jobs WHERE status='queued' ORDER BY created LIMIT 1")][0];
+  if(!job){await this.schedule();return}
+  this.sql.exec("UPDATE jobs SET status='running',tries=tries+1,updated=? WHERE id=?",now,job.id);
+  // Watchdog survives a Worker restart. Normal completion reschedules to the next job.
+  await this.ctx.storage.setAlarm(now+LEASE);
+  try{
+   const response=await analyze(this.env,JSON.parse(job.input));
+   const result=await response.json();
+   if(!response.ok||!Array.isArray(result.items)||!result.items.length)throw Error(result.error||'AI 沒有辨識到食物，請重新拍照');
+   this.sql.exec("UPDATE jobs SET status='ready',result=?,input=NULL,error=NULL,updated=? WHERE id=? AND status='running'",JSON.stringify(result),Date.now(),job.id);
+  }catch(e){
+   this.sql.exec("UPDATE jobs SET status='failed',error=?,input=NULL,updated=? WHERE id=? AND status='running'",String(e.message||'辨識失敗').slice(0,2000),Date.now(),job.id);
+  }
+  await this.schedule();
+ }
+}
