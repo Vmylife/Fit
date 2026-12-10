@@ -4,7 +4,7 @@
   "compatibility_date": "2026-12-10",
   "assets": {"directory":"./public","binding":"ASSETS","run_worker_first":["/api/*"]},
   "vars": {"PRIMARY_MODEL":"gemini-4-hydrogen","BACKUP_MODEL":"gemini-3.8-flash","THIRD_MODEL":"gemini-3.6-flash","LIGHT_MODEL":"gemini-3.5-flash-lite"}
-  ,"durable_objects": {"bindings":[{"name":"AI_JOBS","class_name":"AnalysisJobs"}]},
+  ,"durable_objects": {"code_update_strategy":{"mode":"deferred","max_delay":60},"bindings":[{"name":"AI_JOBS","class_name":"AnalysisJobs"}]},
   "migrations":[{"tag":"fitlog-jobs-v1","new_sqlite_classes":["AnalysisJobs"]}]
   // Optional D1 binding: add "d1_databases": [{"binding":"DB","database_name":"fitlog","database_id":"YOUR_ID"}]
 }
