@@ -120,7 +120,7 @@ export class AnalysisJobs {
   return json(response);
  }
  list(){
-  return [...this.sql.exec("SELECT id,day,meal,mode,status,result,error,created,updated,CASE WHEN input IS NOT NULL AND status='failed' THEN 1 ELSE 0 END AS retryable FROM jobs WHERE status!='deleted' ORDER BY created DESC LIMIT 100")].map(x=>({...x,result:x.result?JSON.parse(x.result):null,remote:true}));
+  return [...this.sql.exec("SELECT id,day,meal,mode,status,result,error,created,updated,CASE WHEN input IS NOT NULL AND status='failed' THEN 1 ELSE 0 END AS retryable,CASE WHEN mode='leftover' THEN COALESCE(json_extract(result,'$.leftover.entryId'),json_extract(input,'$.leftover.entryId')) END AS leftoverEntryId FROM jobs WHERE status!='deleted' ORDER BY created DESC LIMIT 100")].map(x=>({...x,result:x.result?JSON.parse(x.result):null,remote:true}));
  }
  cleanup(now=Date.now()){
   this.sql.exec("DELETE FROM jobs WHERE status IN ('ready','failed','deleted') AND updated<=?",now-JOB_TTL);

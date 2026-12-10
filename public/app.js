@@ -183,7 +183,7 @@ async function runAI(){
 }
 function openLeftoverReview(job){
  const r=job.result,info=r?.leftover,old=state.entries.find(e=>e.id===info?.entryId);
- if(!old||entryVersion(old)!==info.baseVersion)return toast('原餐點已修改或刪除，請移除這筆任務並重新拍剩食');
+ if(!info||!old||entryVersion(old)!==info.baseVersion||!Array.isArray(r.remaining))return toast('原餐點已修改或刪除，請移除這筆任務並重新拍剩食');
  leftoverReview={jobId:job.id,info,percent:r.remaining.slice(),note:r.note,model:r.model};
  $('leftRows').innerHTML=info.originalItems.map((x,i)=>'<label>'+esc(x.name)+' · '+esc(x.portion||'原份量')+'<input type="number" min="0" max="100" step="any" data-percent="'+i+'" placeholder="待確認（0～100）" value="'+esc(r.remaining[i])+'"><small>剩餘百分比（0 = 吃完，100 = 完全沒吃）</small></label>').join('');
  $('leftNote').textContent=(r.note||'')+' · '+(r.model||'');updateLeftSummary();$('leftDialog').showModal();
@@ -193,7 +193,7 @@ function updateLeftSummary(){
  try{
   const items=consumedItems(r.info.originalItems,r.percent);
   const sum=(a,k)=>round(a.reduce((s,i)=>s+(i[k]??0),0));
-  $('leftSummary').textContent=['kcal','protein','carbs','fat'].map(k=>{const original=sum(r.info.originalItems,k),eaten=sum(items,k),unknown=items.some(i=>i[k]==null);return F[k][0]+'：'+original+' → '+eaten+' '+F[k][1]+'（扣 '+round(original-eaten)+'）'+(unknown?'＊':'')}).join('\\n').replace(/\\n/g,'\n');
+  $('leftSummary').textContent=['kcal','protein','carbs','fat'].map(k=>{const original=sum(r.info.originalItems,k),eaten=sum(items,k),unknown=items.some(i=>i[k]==null)||r.info.originalItems.some(i=>i[k]==null);return F[k][0]+'：'+original+' → '+eaten+' '+F[k][1]+'（扣 '+round(original-eaten)+'）'+(unknown?'＊':'')}).join('\\n').replace(/\\n/g,'\n');
   $('leftConfirm').disabled=false;
  }catch{$('leftSummary').textContent='請填寫所有剩食比例，才能計算實際攝取。';$('leftConfirm').disabled=true}
 }
