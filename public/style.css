@@ -5,3 +5,5 @@
 .entrytools{flex-wrap:wrap;justify-content:flex-end;max-width:130px;flex-shrink:0}.entry>div:first-child{min-width:0;overflow-wrap:anywhere}#leftRows label{background:#f3f5f0;border-radius:12px;padding:12px}#leftSummary{line-height:1.8}
 
 .recpanel #recommendBtn{width:100%}.recpanel #recommendGap{font-weight:600;line-height:1.5;margin:5px 0 12px}.recpanel #recommendPending{margin-bottom:0}.recmetrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.recmetrics b{display:block;font-size:15px}.recoption{margin-top:12px}.recoption p,.recoption li{font-size:14px;line-height:1.6;overflow-wrap:anywhere}.recoption ul{padding-left:22px}
+
+.quota-row{border-top:1px solid #dce4dc;padding:12px 0;display:grid;gap:7px;overflow-wrap:anywhere}.quota-row progress{width:100%;height:10px;accent-color:#315b45}.quota-row small{display:block;line-height:1.5}.quota-row .between{flex-wrap:wrap;font-size:14px;gap:5px}.quota-row details summary{font-size:14px;cursor:pointer}.quota-inputs{display:grid;grid-template-columns:1fr;gap:4px}.quota-inputs label{font-size:13px}

@@ -87,21 +87,46 @@ function officialMatch(item,text,otherItems=1){
 }
 const brandPattern=/星巴克|starbucks|麥當勞|mcdonald|肯德基|kfc|摩斯|mos burger|漢堡王|burger king|必勝客|pizza hut|達美樂|subway|7[ -]?11|7[ -]?eleven|統一超商|全家|familymart|萊爾富|ok超商|福樂|義美|光泉|統一|瑞穗|林鳳營|桂格|味全|御飯糰|御茶園|茶裏王|茶裡王|路易莎|louisa|八方雲集|爭鮮|CoCo|五十嵐|50嵐|清心|迷客夏|可不可|龜記|麻古|大苑子|珍煮丹|一沐日|春水堂|得正/i;
 function safeSource(u){try{const a=new URL(u);return a.protocol==='https:'&&!a.username&&!a.password&&u.length<=1500?a.href:null}catch{return null}}
-async function enrichNutrition(env,result,text){
+const SEARCH_MODEL='gemini-2.5-flash-lite';
+const quotaDefaults={'gemini-4-hydrogen':{rpd:20,rpm:5,tpm:250000},'gemini-3.8-flash':{rpd:20,rpm:5,tpm:250000},'gemini-3.6-flash':{rpd:20,rpm:5,tpm:250000},'gemini-3.5-flash-lite':{rpd:500,rpm:15,tpm:250000},'gemini-2.5-flash-lite':{rpd:20,rpm:10,tpm:250000}};
+function configuredModels(env){
+ const map=new Map();
+ for(const [id,role] of [[env.PRIMARY_MODEL||'gemini-4-hydrogen','主力辨識'],[env.BACKUP_MODEL||'gemini-3.8-flash','第一備援'],[env.THIRD_MODEL||'gemini-3.6-flash','第二備援'],[env.LIGHT_MODEL||'gemini-3.5-flash-lite','營養標示'],[SEARCH_MODEL,'聯網查證']]){
+  if(map.has(id))map.get(id).role+='／'+role;else map.set(id,{id,role,defaults:quotaDefaults[id]||{rpd:null,rpm:null,tpm:null}});
+ }
+ return [...map.values()];
+}
+const pacificFmt=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Los_Angeles',year:'numeric',month:'2-digit',day:'2-digit'});
+function quotaDay(ts){const p=Object.fromEntries(pacificFmt.formatToParts(new Date(ts)).map(x=>[x.type,x.value]));return p.year+'-'+p.month+'-'+p.day}
+function nextQuotaReset(now){const day=quotaDay(now);let lo=now,hi=now+27*3600000;while(hi-lo>1000){const mid=Math.floor((lo+hi)/2);if(quotaDay(mid)===day)lo=mid;else hi=mid}return Math.ceil(hi/1000)*1000}
+async function trackedGenerate(model,purpose,url,options,track){
+ let id=null;try{id=track?.start(model,purpose)}catch(e){console.warn('usage start failed',e.name)}
+ let response,raw=null,status='network',input=null,total=null;
+ try{
+  response=await fetch(url,options);status=String(response.status);
+  try{raw=await response.json()}catch{}
+  const u=raw?.usageMetadata;
+  if(Number.isSafeInteger(u?.promptTokenCount)&&u.promptTokenCount>=0)input=u.promptTokenCount;
+  if(Number.isSafeInteger(u?.totalTokenCount)&&u.totalTokenCount>=0)total=u.totalTokenCount;
+  return {response,raw};
+ }catch(e){status=options.signal?.aborted?'timeout':'network';throw e}
+ finally{try{if(id!=null)track?.finish(id,status,input,total)}catch(e){console.warn('usage finish failed',e.name)}}
+}
+async function enrichNutrition(env,result,text,track){
  if(result.source==='label'||!result.items?.length)return result;
  let matched=0;
  result.items=result.items.map(i=>{const x=officialMatch(i,text,result.items.length);if(x)matched++;return x||i});
  if(matched)result.note=[result.note,'已套用 '+matched+' 項官方資料快照（2026-12-10 核對）；標準配方與完整份量假設請確認。其他欄位保留合理 AI 估算；碳水近似校正，無法合理估計仍為未知。'].filter(Boolean).join(' ');
  const candidates=result.items.filter(i=>!i.reference&&(brandPattern.test(i.name)||result.items.length===1&&brandPattern.test(text))).slice(0,8);
  if(!candidates.length)return result;
- const model='gemini-2.5-flash-lite';
+ const model=SEARCH_MODEL;
  const ctrl=new AbortController(),timer=setTimeout(()=>ctrl.abort(),35000);
  try{
   // Only recognized item names/servings, not photographs or personal logs, go to the search model.
   const query='請使用 Google 搜尋，查台灣品牌官方營養資訊。下面每個品項必須核對完整名稱、冰熱、杯型、容量、份數。只列官方頁面明確公布的數值及其單位；無法核對時明說，客製化不可以當原配方。以繁體中文短句分項呈現，包含官方頁面名稱、具體份量及熱量、糖、蛋白質、碳水、脂肪、鈉、纖維（只列公布的），不要補猜，請附搜尋來源。資料：'+JSON.stringify(candidates.map(i=>({name:i.name,portion:i.portion})));
-  const response=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},body:JSON.stringify({contents:[{parts:[{text:query}]}],tools:[{google_search:{}}],generationConfig:{maxOutputTokens:1600}}),signal:ctrl.signal});
+  const {response,raw}=await trackedGenerate(model,'search','https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},body:JSON.stringify({contents:[{parts:[{text:query}]}],tools:[{google_search:{}}],generationConfig:{maxOutputTokens:1600}}),signal:ctrl.signal},track);
   if(!response.ok){result.lookup={status:'unavailable',message:'聯網搜尋暫不可用（HTTP '+response.status+'）；未核對的數值仍為 AI 估算。'};return result}
-  const raw=await response.json(),c=raw.candidates?.[0],meta=c?.groundingMetadata||{};
+  const c=raw?.candidates?.[0],meta=c?.groundingMetadata||{};
   const supported=new Set((meta.groundingSupports||[]).flatMap(x=>x.groundingChunkIndices||[]));
   const sources=(meta.groundingChunks||[]).flatMap((x,i)=>{const url=safeSource(x.web?.uri||'');return url&&supported.has(i)?[{url,title:String(x.web?.title||'搜尋來源').slice(0,150)}]:[]}).slice(0,8);
   const body=c?.content?.parts?.filter(p=>!p.thought).map(p=>p.text||'').join('').trim()||'';
@@ -112,7 +137,7 @@ async function enrichNutrition(env,result,text){
  finally{clearTimeout(timer)}
  return result;
 }
-async function analyze(env,body){
+async function analyze(env,body,track){
  const text=String(body.text||'').slice(0,2000),image=body.image,left=body.mode==='leftover'?body.leftover:null,rec=body.mode==='recommend'?body.recommendation:null;
  if(body.mode==='recommend'&&!validRecommendation(rec))return json({error:'下一餐推薦資料格式不符'},400);
  if(body.mode==='leftover'&&(!image||!validLeftover(left)))return json({error:'剩食任務格式不符'},400);
@@ -133,8 +158,8 @@ async function analyze(env,body){
   let timer,controller=new AbortController();
   try{
    timer=setTimeout(()=>controller.abort(),model===light?30000:55000);
-   const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(model)+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},body:payload,signal:controller.signal});
-   let raw;try{raw=await r.json()}catch{errors.push(model+' HTTP '+r.status+'（非 JSON 回應）');continue}
+   const {response:r,raw}=await trackedGenerate(model,body.mode||'precise','https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(model)+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},body:payload,signal:controller.signal},track);
+   if(!raw){errors.push(model+' HTTP '+r.status+'（非 JSON 回應）');continue}
    if(!r.ok){
     const code=r.status,reason=String(raw.error?.status||'').replace(/[^A-Z_]/g,'').slice(0,60);
     const detail=code===429?'額度或頻率限制':code===403||code===401?'金鑰權限或地區限制':code===400?'請求格式、金鑰或模型設定不符':code===404?'模型不存在或未開放':code>=500?'Google 服務暫時異常':code===402?'帳單限制':'請求失敗';
@@ -148,14 +173,14 @@ async function analyze(env,body){
    if(!out){errors.push(model+' 未回傳內容（'+String(raw.candidates?.[0]?.finishReason||raw.promptFeedback?.blockReason||'未知')+'）');continue}
    out=out.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
    const parsed=rec?cleanRecommendation(JSON.parse(out),rec):left?cleanLeftover(JSON.parse(out),left):clean(JSON.parse(out));
-   if(!rec&&!left&&body.mode!=='label')await enrichNutrition(env,parsed,text);
+   if(!rec&&!left&&body.mode!=='label')await enrichNutrition(env,parsed,text,track);
    return json({...parsed,model,attempts:errors});
   }catch(e){errors.push(model+(controller.signal.aborted?' 等待逾時':' 回應解析或連線失敗'));console.warn('Gemini request failed',model,e.name);}
   finally{clearTimeout(timer)}
  }
  return json({error:'AI 辨識失敗：'+errors.join('；')+'。可重新辨識或手動記錄。'},502);
 }
-export default {async fetch(req,env){const u=new URL(req.url);if(!u.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.APP_TOKEN)return json({error:'請先設定 APP_TOKEN'},503);if(req.headers.get('Authorization')!==`Bearer ${env.APP_TOKEN}`)return json({error:'App 通行密碼錯誤'},401);try{if(u.pathname==='/api/status'&&req.method==='GET')return json({ai:!!env.GEMINI_API_KEY,cloud:!!env.AI_JOBS||!!env.DB,background:!!env.AI_JOBS,autosync:!!env.AI_JOBS});if(u.pathname==='/api/sync'||u.pathname==='/api/jobs'||u.pathname.startsWith('/api/jobs/')){if(!env.AI_JOBS)return json({error:'雲端背景辨識尚未完成部署'},503);return await env.AI_JOBS.get(env.AI_JOBS.idFromName('fitlog-personal-v1')).fetch(req);}if(u.pathname==='/api/analyze'&&req.method==='POST'){if(Number(req.headers.get('content-length'))>4000000)return json({error:'照片過大'},413);const raw=await req.text();if(raw.length>4000000)return json({error:'照片過大'},413);return await analyze(env,JSON.parse(raw));}if(u.pathname==='/api/state'&&env.DB){if(req.method==='GET'){const r=await env.DB.prepare('SELECT data, revision FROM app_state WHERE id=1').first();return json(r?{state:JSON.parse(r.data),revision:r.revision}:{state:null,revision:0});}if(req.method==='PUT'){const raw=await req.text();if(raw.length>1500000)return json({error:'資料過大，請匯出備份'},413);const {state,revision}=JSON.parse(raw);if(!state||!Array.isArray(state.entries)||!Array.isArray(state.weights)||!state.goals||!Number.isInteger(revision))return json({error:'格式錯誤'},400);let r;if(revision===0)r=await env.DB.prepare('INSERT OR IGNORE INTO app_state(id,data,revision) VALUES(1,?,1)').bind(JSON.stringify(state)).run();else r=await env.DB.prepare('UPDATE app_state SET data=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify(state),revision).run();return r.meta.changes?json({revision:revision+1}):json({error:'雲端有較新資料，請先下載或備份'},409);}}return json({error:'功能未設定'},404);}catch(e){console.warn('Worker request failed',e.name);return json({error:'後端處理失敗（'+e.name+'），請重新嘗試'},500);}}};
+export default {async fetch(req,env){const u=new URL(req.url);if(!u.pathname.startsWith('/api/'))return env.ASSETS.fetch(req);if(!env.APP_TOKEN)return json({error:'請先設定 APP_TOKEN'},503);if(req.headers.get('Authorization')!==`Bearer ${env.APP_TOKEN}`)return json({error:'App 通行密碼錯誤'},401);try{if(u.pathname==='/api/status'&&req.method==='GET')return json({ai:!!env.GEMINI_API_KEY,cloud:!!env.AI_JOBS||!!env.DB,background:!!env.AI_JOBS,autosync:!!env.AI_JOBS});if(u.pathname==='/api/sync'||u.pathname==='/api/usage'||(u.pathname==='/api/analyze'&&env.AI_JOBS)||u.pathname==='/api/jobs'||u.pathname.startsWith('/api/jobs/')){if(!env.AI_JOBS)return json({error:'雲端背景辨識尚未完成部署'},503);return await env.AI_JOBS.get(env.AI_JOBS.idFromName('fitlog-personal-v1')).fetch(req);}if(u.pathname==='/api/analyze'&&req.method==='POST'){if(Number(req.headers.get('content-length'))>4000000)return json({error:'照片過大'},413);const raw=await req.text();if(raw.length>4000000)return json({error:'照片過大'},413);return await analyze(env,JSON.parse(raw));}if(u.pathname==='/api/state'&&env.DB){if(req.method==='GET'){const r=await env.DB.prepare('SELECT data, revision FROM app_state WHERE id=1').first();return json(r?{state:JSON.parse(r.data),revision:r.revision}:{state:null,revision:0});}if(req.method==='PUT'){const raw=await req.text();if(raw.length>1500000)return json({error:'資料過大，請匯出備份'},413);const {state,revision}=JSON.parse(raw);if(!state||!Array.isArray(state.entries)||!Array.isArray(state.weights)||!state.goals||!Number.isInteger(revision))return json({error:'格式錯誤'},400);let r;if(revision===0)r=await env.DB.prepare('INSERT OR IGNORE INTO app_state(id,data,revision) VALUES(1,?,1)').bind(JSON.stringify(state)).run();else r=await env.DB.prepare('UPDATE app_state SET data=?,revision=revision+1 WHERE id=1 AND revision=?').bind(JSON.stringify(state),revision).run();return r.meta.changes?json({revision:revision+1}):json({error:'雲端有較新資料，請先下載或備份'},409);}}return json({error:'功能未設定'},404);}catch(e){console.warn('Worker request failed',e.name);return json({error:'後端處理失敗（'+e.name+'），請重新嘗試'},500);}}};
 
 const JOB_TTL=7*86400000,LEASE=360000;
 const validDay=d=>typeof d==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(d);
@@ -180,6 +205,27 @@ export class AnalysisJobs {
   this.sql.exec("CREATE TABLE IF NOT EXISTS sync_seen (id TEXT PRIMARY KEY)");
   this.sql.exec("CREATE TABLE IF NOT EXISTS sync_meta (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)");
   this.sql.exec("INSERT OR IGNORE INTO sync_meta(id,revision) VALUES(1,0)");
+  this.sql.exec("CREATE TABLE IF NOT EXISTS ai_usage (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, day TEXT NOT NULL, model TEXT NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL, input_tokens INTEGER, total_tokens INTEGER)");
+  this.sql.exec("CREATE INDEX IF NOT EXISTS ai_usage_day ON ai_usage(day,model)");
+  this.sql.exec("CREATE INDEX IF NOT EXISTS ai_usage_ts ON ai_usage(ts)");
+  this.sql.exec("CREATE TABLE IF NOT EXISTS ai_usage_meta (id INTEGER PRIMARY KEY, started INTEGER NOT NULL)");
+  this.sql.exec("INSERT OR IGNORE INTO ai_usage_meta(id,started) VALUES(1,?)",Date.now());
+ }
+ usageTracker(){
+  return {
+   start:(model,purpose)=>{const id=crypto.randomUUID(),now=Date.now();this.sql.exec("INSERT INTO ai_usage(id,ts,day,model,purpose,status) VALUES(?,?,?,?,?,'pending')",id,now,quotaDay(now),model,purpose);return id},
+   finish:(id,status,input,total)=>{this.sql.exec("UPDATE ai_usage SET status=?,input_tokens=?,total_tokens=? WHERE id=?",status,input,total,id)}
+  };
+ }
+ usage(){
+  const now=Date.now(),day=quotaDay(now);
+  this.sql.exec("DELETE FROM ai_usage WHERE ts<?",now-35*86400000);
+  const started=[...this.sql.exec("SELECT started FROM ai_usage_meta WHERE id=1")][0].started;
+  const rows=[...this.sql.exec("SELECT model,COUNT(*) AS attempts,SUM(CASE WHEN status GLOB '2[0-9][0-9]' THEN 1 ELSE 0 END) AS success,SUM(CASE WHEN status='429' THEN 1 ELSE 0 END) AS limited,SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,SUM(CASE WHEN purpose='search' THEN 1 ELSE 0 END) AS searchCalls,COALESCE(SUM(input_tokens),0) AS inputTokens,COALESCE(SUM(total_tokens),0) AS totalTokens,SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END) AS unknownTokens FROM ai_usage WHERE day=? GROUP BY model",day)];
+  const recent=[...this.sql.exec("SELECT model,COUNT(*) AS rpm,COALESCE(SUM(input_tokens),0) AS tpm,SUM(CASE WHEN input_tokens IS NULL THEN 1 ELSE 0 END) AS unknown FROM ai_usage WHERE ts>=? GROUP BY model",now-60000)];
+  const last=[...this.sql.exec("SELECT model,status,ts FROM ai_usage a WHERE ts=(SELECT MAX(ts) FROM ai_usage b WHERE b.model=a.model) ORDER BY ts DESC LIMIT 50")];
+  const models=configuredModels(this.env).map(m=>{const a=rows.find(x=>x.model===m.id)||{},b=recent.find(x=>x.model===m.id)||{},l=last.find(x=>x.model===m.id);return {...m,attempts:a.attempts||0,success:a.success||0,limited:a.limited||0,pending:a.pending||0,searchCalls:a.searchCalls||0,inputTokens:a.inputTokens||0,totalTokens:a.totalTokens||0,unknownTokens:a.unknownTokens||0,rpm:b.rpm||0,tpm:b.tpm||0,unknownMinute:b.unknown||0,last:l||null}});
+  return json({models,day,started,now,reset:nextQuotaReset(now),scope:'fitlog_only'});
  }
  syncRecords(body){
   if(!body||!Number.isSafeInteger(body.since)||body.since< -1||!Array.isArray(body.ops)||body.ops.length>40||!body.ops.every(validSyncOp))return json({error:'同步資料格式錯誤；本機紀錄仍保留，請匯出備份'},400);
@@ -235,6 +281,8 @@ export class AnalysisJobs {
   const u=new URL(req.url),method=req.method;
   try{
    if(!this.env.APP_TOKEN||req.headers.get('Authorization')!=='Bearer '+this.env.APP_TOKEN)return json({error:'App 通行密碼錯誤'},401);
+   if(u.pathname==='/api/usage'&&method==='GET')return this.usage();
+   if(u.pathname==='/api/analyze'&&method==='POST'){if(Number(req.headers.get('content-length'))>4000000)return json({error:'照片過大'},413);const raw=await req.text();if(raw.length>4000000)return json({error:'照片過大'},413);return await analyze(this.env,JSON.parse(raw),this.usageTracker());}
    if(u.pathname==='/api/sync'&&method==='POST'){if(Number(req.headers.get('content-length'))>2000000)return json({error:'同步批次過大'},413);const raw=await req.text();if(raw.length>2000000)return json({error:'同步批次過大'},413);return this.syncRecords(JSON.parse(raw));}
    this.cleanup();
    if(u.pathname==='/api/jobs'&&method==='GET')return json({jobs:this.list(),background:true});
@@ -294,7 +342,7 @@ export class AnalysisJobs {
   // Watchdog survives a Worker restart. Normal completion reschedules to the next job.
   await this.ctx.storage.setAlarm(now+LEASE);
   try{
-   const response=await analyze(this.env,JSON.parse(job.input));
+   const response=await analyze(this.env,JSON.parse(job.input),this.usageTracker());
    const result=await response.json();
    if(!response.ok||!(Array.isArray(result.items)&&result.items.length||Array.isArray(result.options)&&result.options.length===3))throw Error(result.error||'AI 沒有辨識到食物，請重新拍照');
    this.sql.exec("UPDATE jobs SET status='ready',result=?,input=NULL,error=NULL,updated=? WHERE id=? AND status='running'",JSON.stringify(result),Date.now(),job.id);

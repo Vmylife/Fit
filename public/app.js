@@ -296,9 +296,46 @@ let lastPoll=0;setInterval(()=>{if(document.hidden||!token)return;const active=j
 function setDay(d){if(!d)return;day=d;render()}$('day').onchange=e=>setDay(e.target.value);$('prev').onclick=()=>setDay(offset(day,-1));$('next').onclick=()=>setDay(offset(day,1));$('today').onclick=()=>setDay(date());$('bodydate').value=date();$('bodyform').onsubmit=e=>{e.preventDefault();let d=$('bodydate').value,w=$('weight').value===''?null:+$('weight').value,z=$('waist').value===''?null:+$('waist').value;if(w===null&&z===null)return toast('請輸入體重或腰圍');let old=state.weights.find(x=>x.day===d);state.weights=state.weights.filter(x=>x.day!==d).concat({day:d,weight:w??old?.weight??null,waist:z??old?.waist??null});persist();toast('已儲存')};$('bodylist').onclick=e=>{let d=e.target.dataset.bodydel;if(d&&confirm('刪除這筆體態紀錄？')){state.weights=state.weights.filter(x=>x.day!==d);persist()}};$('goals').onsubmit=e=>{e.preventDefault();state.goals=Object.fromEntries([...new FormData(e.target)].map(([k,v])=>[k,+v]));persist();toast('目標已更新')};
 $('connect').onclick=async()=>{
  token=$('token').value.trim();localStorage.setItem('fitlog-token',token);rev=null;lastCloudOK=false;cloudStatus();
- try{const r=await api('status');$('status').textContent='AI：'+(r.ai?'已設定':'未設定')+'；自動雲端同步：'+(r.autosync?'已啟用':'未啟用')+'；背景辨識：'+(r.background?'已啟用':'未啟用');if(r.background)void refreshJobs();if(r.autosync)void syncCloud()}
+ try{const r=await api('status');$('status').textContent='AI：'+(r.ai?'已設定':'未設定')+'；自動雲端同步：'+(r.autosync?'已啟用':'未啟用')+'；背景辨識：'+(r.background?'已啟用':'未啟用');if(r.background)void refreshJobs();if(r.autosync)void syncCloud();void refreshUsage()}
  catch(e){$('status').textContent=e.message;cloudStatus()}
 };
 $('syncNow').onclick=()=>void syncCloud();
+
+let usageData=null,usageBusy=false,usageLimits={};
+try{const q=JSON.parse(localStorage.getItem('fitlog-quota-limits-v1')||'{}');if(q&&typeof q==='object'&&!Array.isArray(q))usageLimits=q}catch{}
+const quotaKeys=['rpd','rpm','tpm'];
+function quotaLimit(m,k){const n=usageLimits[m.id]?.[k]??m.defaults[k];return Number.isSafeInteger(n)&&n>=0?n:null}
+function usageDate(t){return new Date(t).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',hour12:false})}
+function usageStatus(v){return v==='pending'?'尚未取得回應':v==='timeout'?'逾時':v==='network'?'連線失敗':v==='429'?'429 額度／頻率限制':/^2[0-9]{2}$/.test(v)?'HTTP '+v+' 成功':'HTTP '+v}
+function drawUsage(){
+ const r=usageData;if(!r)return;
+ $('usageTime').textContent='額度日（美西）：'+r.day+'｜下次重置（台灣）：'+usageDate(r.reset)+'｜統計自 '+usageDate(r.started)+' 起';
+ $('usageRows').innerHTML=r.models.map(m=>{
+  const limit=quotaLimit(m,'rpd'),rpm=quotaLimit(m,'rpm'),tpm=quotaLimit(m,'tpm');
+  const remaining=limit===null?'未設定':Math.max(0,limit-m.attempts)+' 次';
+  const pct=limit>0?Math.min(100,m.attempts/limit*100):0;
+  const label=(v,l)=>v.toLocaleString('zh-TW')+' / '+(l===null?'未設定':l.toLocaleString('zh-TW'));
+  return '<div class="quota-row"><strong>'+esc(m.id)+'</strong><small class="muted">'+esc(m.role)+'</small><div class="between"><span>今日呼叫 '+label(m.attempts,limit)+'</span><b>估計剩 '+remaining+'</b></div><progress max="100" value="'+pct+'"></progress><small>最近 60 秒：'+label(m.rpm,rpm)+' 次 · 輸入 Token '+label(m.tpm,tpm)+(m.unknownMinute?'（'+m.unknownMinute+' 次未知）':'')+'</small><small>成功 HTTP 2xx：'+m.success+' · 429：'+m.limited+' · 其他錯誤：'+Math.max(0,m.attempts-m.success-m.limited-m.pending)+' · 未回應：'+m.pending+'</small><small>今日已知 Token（輸入／總計）：'+m.inputTokens.toLocaleString('zh-TW')+' / '+m.totalTokens.toLocaleString('zh-TW')+(m.unknownTokens?'（'+m.unknownTokens+' 次輸入未知）':'')+'</small><small>最近呼叫：'+(m.last?esc(usageStatus(m.last.status))+' · '+esc(usageDate(m.last.ts)):'尚無紀錄')+'</small><details><summary>調整參考額度</summary><div class="quota-inputs">'+quotaKeys.map(k=>'<label>'+({rpd:'每日次數',rpm:'每分鐘次數',tpm:'每分鐘輸入 Token'}[k])+'<input type="number" min="0" max="1000000000" step="1" data-model="'+esc(m.id)+'" data-quota="'+k+'" value="'+esc(quotaLimit(m,k))+'" placeholder="未知"></label>').join('')+'</div></details></div>';
+ }).join('');
+}
+async function refreshUsage(){
+ if(usageBusy)return;if(!token){$('usageMessage').textContent='請先設定 App 通行密碼';return}
+ usageBusy=true;$('usageRefresh').disabled=true;$('usageMessage').textContent='讀取雲端統計中…';
+ try{const r=await api('usage');if(!Array.isArray(r.models)||r.scope!=='fitlog_only')throw Error('統計格式不符');usageData=r;drawUsage();$('usageMessage').textContent='最後更新 '+usageDate(r.now)}
+ catch(e){$('usageMessage').textContent='無法更新：'+e.message+(usageData?'（下方為上次資料）':'')}
+ finally{usageBusy=false;$('usageRefresh').disabled=false}
+}
+$('usageRefresh').onclick=()=>void refreshUsage();
+$('usageRows').onchange=e=>{
+ const el=e.target,id=el.dataset.model,k=el.dataset.quota;if(!id||!quotaKeys.includes(k)||!usageData?.models.some(m=>m.id===id))return;
+ const n=el.value===''?null:Number(el.value);
+ if(n!==null&&(!Number.isSafeInteger(n)||n<0||n>1000000000)){toast('額度必須為非負整數');return}
+ const old=usageLimits[id]||{};if(n===null)delete old[k];else old[k]=n;usageLimits[id]=old;
+ try{localStorage.setItem('fitlog-quota-limits-v1',JSON.stringify(usageLimits))}catch{toast('額度設定無法儲存')}
+ drawUsage();
+};
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!$('settings').hidden)void refreshUsage()});
+setInterval(()=>{if(!document.hidden&&!$('settings').hidden&&token&&!$('usageRows').contains(document.activeElement)&&!$('usageRows').querySelector('details[open]'))void refreshUsage()},30000);
+
 function validate(s){if(!s||!Array.isArray(s.entries)||!Array.isArray(s.weights)||!s.goals||s.entries.some(e=>typeof e.id!=='string'||typeof e.day!=='string'||!Array.isArray(e.items)||e.items.some(i=>typeof i.name!=='string'||Object.keys(F).some(k=>i[k]!=null&&(typeof i[k]!=='number'||!Number.isFinite(i[k])||i[k]<0))))||s.weights.some(w=>typeof w.day!=='string'))throw Error('備份格式錯誤');s.goals=Object.fromEntries(Object.keys(F).map(k=>[k,Number.isFinite(s.goals[k])&&s.goals[k]>0?s.goals[k]:defaults.goals[k]]));return s}$('export').onclick=()=>{let a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:'application/json'}));a.href=url;a.download='fitlog-'+date()+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};$('importBtn').onclick=()=>$('import').click();$('import').onchange=async()=>{try{let s=validate(JSON.parse(await $('import').files[0].text()));if(confirm('匯入備份並合併到現有紀錄？同一筆 ID 以備份內容為準，其他紀錄保留；營養目標也會更新。')){state=applyRecords(state,[...recordMap(s).values()]);persist();goals();toast('已合併備份')}}catch(e){toast(e.message)}finally{$('import').value=''}};
-document.querySelector('nav').onclick=e=>{let b=e.target.closest('[data-page]');if(!b)return;for(let x of ['home','trends','settings'])$(x).hidden=x!==b.dataset.page;document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));$('heading').textContent={home:'今日營養',trends:'紀錄與趨勢',settings:'個人設定'}[b.dataset.page]};goals();saveJobs();render();cloudStatus();void syncCloud();void refreshJobs();if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+document.querySelector('nav').onclick=e=>{let b=e.target.closest('[data-page]');if(!b)return;for(let x of ['home','trends','settings'])$(x).hidden=x!==b.dataset.page;document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('active',x===b));$('heading').textContent={home:'今日營養',trends:'紀錄與趨勢',settings:'個人設定'}[b.dataset.page];if(b.dataset.page==='settings')void refreshUsage()};goals();saveJobs();render();cloudStatus();void syncCloud();void refreshJobs();if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
